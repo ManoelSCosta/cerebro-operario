@@ -1,29 +1,21 @@
 """
-workers.py — Executes a Worker agent session and returns the result as a string.
+workers.py — Executes a Worker via Groq API and returns the result as a string.
 """
 
 import os
-import anthropic
+import time
+import groq
 from dotenv import load_dotenv
+
+from config import WORKER_MODEL, WORKER_SYSTEM_PROMPTS
 
 load_dotenv()
 
-WORKER_ENV_KEYS: dict[str, str] = {
-    "developer": "DEVELOPER_AGENT_ID",
-    "tester": "TESTER_AGENT_ID",
-    "revisor": "REVISOR_AGENT_ID",
-}
 
-
-def run_worker_session(
-    client: anthropic.Anthropic,
-    worker_name: str,
-    task: str,
-) -> str:
-    """Execute a Worker agent session and return the consolidated text response.
+def run_worker(worker_name: str, task: str) -> str:
+    """Call a Worker agent via Groq and return its text response.
 
     Args:
-        client: Initialized Anthropic client.
         worker_name: One of "developer", "tester", or "revisor".
         task: Detailed description of the subtask for the worker.
 
@@ -32,51 +24,41 @@ def run_worker_session(
 
     Raises:
         ValueError: If worker_name is not recognized.
-        EnvironmentError: If the agent ID env var is not set.
+        EnvironmentError: If GROQ_API_KEY is not set.
     """
-    if worker_name not in WORKER_ENV_KEYS:
+    if worker_name not in ("developer", "tester", "revisor"):
         raise ValueError(
             f"Unknown worker '{worker_name}'. "
-            f"Valid options: {list(WORKER_ENV_KEYS.keys())}"
+            "Valid options: developer, tester, revisor"
         )
 
-    env_key = WORKER_ENV_KEYS[worker_name]
-    agent_id = os.environ.get(env_key)
-    if not agent_id:
-        raise EnvironmentError(
-            f"{env_key} not set. Run setup_agents.py first."
-        )
+    api_key = os.environ.get("GROQ_API_KEY")
+    if not api_key:
+        raise EnvironmentError("GROQ_API_KEY not set. Add it to your .env file.")
 
-    print(f"  [{worker_name.upper()}] Starting session...")
+    client = groq.Groq(api_key=api_key)
+    system_prompt = WORKER_SYSTEM_PROMPTS[worker_name]
 
-    session = client.beta.sessions.create(
-        agent={"type": "agent", "id": agent_id},
-    )
+    print(f"  [{worker_name.upper()}] Calling Groq ({WORKER_MODEL})...")
 
-    response_parts: list[str] = []
-
-    # Stream-first: open stream before sending the message
-    with client.beta.sessions.stream(session_id=session.id) as stream:
-        client.beta.sessions.events.send(
-            session_id=session.id,
-            events=[
-                {
-                    "type": "user.message",
-                    "content": [{"type": "text", "text": task}],
-                }
-            ],
-        )
-        for event in stream:
-            if event.type == "agent.message":
-                for block in event.content:
-                    if block.type == "text":
-                        response_parts.append(block.text)
-            elif event.type == "session.status_idle":
-                if event.stop_reason.type != "requires_action":
-                    break
-            elif event.type == "session.status_terminated":
-                break
-
-    result = "".join(response_parts).strip()
-    print(f"  [{worker_name.upper()}] Done ({len(result)} chars).")
-    return result
+    max_retries = 4
+    delay = 2.0
+    for attempt in range(max_retries):
+        try:
+            response = client.chat.completions.create(
+                model=WORKER_MODEL,
+                messages=[
+                    {"role": "system", "content": system_prompt},
+                    {"role": "user", "content": task},
+                ],
+            )
+            result = response.choices[0].message.content or ""
+            print(f"  [{worker_name.upper()}] Done ({len(result)} chars).")
+            return result
+        except groq.RateLimitError:
+            if attempt < max_retries - 1:
+                print(f"  [{worker_name.upper()}] Rate limit hit, retrying in {delay:.0f}s...")
+                time.sleep(delay)
+                delay *= 2
+            else:
+                raise

@@ -1,92 +1,70 @@
 # Cérebro-Operário
 
-A multi-agent AI ecosystem where an intelligent orchestrator (Brain/Opus) decomposes complex tasks and delegates subtasks to specialized worker agents (Developer, Tester, Revisor), optimizing cost and performance.
+Multi-agent ecosystem powered by **Groq + Llama** (free tier). A Brain agent decomposes complex tasks and delegates subtasks to specialized Workers (Developer, Tester, Revisor) — all running on Groq's free API.
 
 ## Architecture
 
 ```
-User → Orchestrator → Brain (Opus 4.6)
-                          ↓ delegate_task
-                      Developer (Sonnet 4.6)
-                      Tester    (Sonnet 4.6)
-                      Revisor   (Haiku 4.5)
-                          ↓ results
-                      Brain consolidates → User
+User → Orchestrator → Brain (llama-3.3-70b-versatile)
+                          ↓ delegate_task tool call
+                      Developer / Tester / Revisor (llama-3.1-8b-instant)
+                          ↓ result
+                      Brain → consolidated final response → User
 ```
-
-## Agents
-
-| Agent     | Model               | Role                                      |
-|-----------|---------------------|-------------------------------------------|
-| Brain     | claude-opus-4-6     | Decomposes tasks, orchestrates workers    |
-| Developer | claude-sonnet-4-6   | Implements clean, typed Python code       |
-| Tester    | claude-sonnet-4-6   | Writes pytest test cases                  |
-| Revisor   | claude-haiku-4-5    | Reviews PEP8, security, best practices    |
 
 ## Setup
 
-### 1. Install dependencies
+### 1. Get a free Groq API key
+
+Sign up at <https://console.groq.com> and generate an API key (`gsk_...`).
+
+### 2. Configure the environment
+
+```bash
+cp .env.example .env
+# Edit .env and set your GROQ_API_KEY
+```
+
+Or export it directly (persists across sessions if added to `~/.bashrc`):
+
+```bash
+export GROQ_API_KEY=gsk_your_key_here
+```
+
+### 3. Install dependencies
 
 ```bash
 pip install -r requirements.txt
 ```
 
-### 2. Configure your API key
-
-Create a `.env` file in the project root:
-
-```
-ANTHROPIC_API_KEY=your_api_key_here
-```
-
-### 3. Create the agents (one-time setup)
-
-```bash
-python setup_agents.py
-```
-
-This creates the 4 Managed Agents on Anthropic and saves their IDs to `.env`.
-
 ## Usage
 
 ```bash
-python orchestrator.py "<your task here>"
+python orchestrator.py "Crie uma função Python que calcula o n-ésimo Fibonacci de forma eficiente."
 ```
 
-**Example:**
-
-```bash
-python orchestrator.py "Create a Python function that validates email addresses using regex"
-```
-
-## End-to-End Test
+## End-to-end test
 
 ```bash
 python test_flow.py
 ```
 
-Submits a Fibonacci task, verifies that the Brain delegates to workers, and checks that the final response contains valid Python code.
+Verifies that the Brain delegates to at least the Developer worker and that the final response contains valid Python code.
 
-## File Structure
+## Files
 
-```
-cerebro-operario/
-├── setup_agents.py        # One-time agent creation
-├── orchestrator.py        # Main orchestration loop
-├── workers.py             # Worker session execution
-├── test_flow.py           # End-to-end validation
-├── prompts/
-│   ├── brain.md           # Brain system prompt
-│   ├── developer.md       # Developer system prompt
-│   ├── tester.md          # Tester system prompt
-│   └── revisor.md         # Revisor system prompt
-├── .env                   # API key + agent IDs (not committed)
-└── requirements.txt       # Python dependencies
-```
+| File | Description |
+|---|---|
+| `config.py` | Groq models, tool schema, system prompt loader |
+| `orchestrator.py` | Main loop: Brain tool-call cycle via Groq |
+| `workers.py` | Worker calls via Groq with retry/backoff |
+| `prompts/` | System prompts for Brain, Developer, Tester, Revisor |
+| `test_flow.py` | End-to-end validation |
+| `setup_agents.py` | Legacy Anthropic Managed Agents setup (not used) |
 
-## How It Works
+## Models
 
-1. `orchestrator.py` creates a Brain session and sends the user's prompt.
-2. The Brain uses the `delegate_task` tool to assign subtasks to workers.
-3. The orchestrator intercepts each `agent.custom_tool_use` event, runs the appropriate worker session via `workers.py`, and returns the result as `user.custom_tool_result`.
-4. The Brain consolidates all worker results and returns the final response.
+| Agent | Model | Notes |
+|---|---|---|
+| Brain | `llama-3.3-70b-versatile` | Best function-calling support on Groq |
+| Developer / Tester / Revisor | `llama-3.1-8b-instant` | Fast, high RPM on free tier |

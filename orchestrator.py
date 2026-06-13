@@ -1,8 +1,8 @@
 """
-orchestrator.py — Main Cérebro-Operário orchestrator.
+orchestrator.py — Main Cérebro-Operário orchestrator (Groq/Llama).
 
-Manages the Brain agent session, intercepts delegate_task tool calls,
-dispatches them to Worker agents, and returns the consolidated final answer.
+Manages the Brain tool-call loop via Groq API, dispatches delegate_task
+calls to Worker agents, and returns the consolidated final answer.
 
 Usage:
     python orchestrator.py "<your task here>"
@@ -11,10 +11,12 @@ Usage:
 import argparse
 import json
 import os
-import anthropic
+import time
+import groq
 from dotenv import load_dotenv
 
-from workers import run_worker_session
+from config import BRAIN_MODEL, DELEGATE_TASK_TOOL, WORKER_SYSTEM_PROMPTS
+from workers import run_worker
 
 load_dotenv()
 
@@ -34,126 +36,105 @@ def run(
         The Brain's final consolidated response as a string.
 
     Raises:
-        EnvironmentError: If BRAIN_AGENT_ID or ANTHROPIC_API_KEY are not set.
+        EnvironmentError: If GROQ_API_KEY is not set.
     """
-    api_key = os.environ.get("ANTHROPIC_API_KEY")
+    api_key = os.environ.get("GROQ_API_KEY")
     if not api_key:
-        raise EnvironmentError(
-            "ANTHROPIC_API_KEY not set. Add it to your .env file."
-        )
+        raise EnvironmentError("GROQ_API_KEY not set. Add it to your .env file.")
 
-    brain_agent_id = os.environ.get("BRAIN_AGENT_ID")
-    if not brain_agent_id:
-        raise EnvironmentError(
-            "BRAIN_AGENT_ID not set. Run setup_agents.py first."
-        )
+    client = groq.Groq(api_key=api_key)
 
-    client = anthropic.Anthropic(api_key=api_key)
+    messages: list[dict] = [
+        {"role": "system", "content": WORKER_SYSTEM_PROMPTS["brain"]},
+        {"role": "user", "content": user_prompt},
+    ]
 
-    print("Starting Brain session...")
-    session = client.beta.sessions.create(
-        agent={"type": "agent", "id": brain_agent_id},
-    )
-    session_id = session.id
-    print(f"Brain session: {session_id}\n")
-
-    final_response_parts: list[str] = []
-    first_message = True
+    max_retries = 4
 
     while True:
-        tool_calls: list = []
-        response_parts: list[str] = []
-
-        # Stream-first: open stream before sending any event
-        with client.beta.sessions.stream(session_id=session_id) as stream:
-            if first_message:
-                client.beta.sessions.events.send(
-                    session_id=session_id,
-                    events=[
-                        {
-                            "type": "user.message",
-                            "content": [{"type": "text", "text": user_prompt}],
-                        }
-                    ],
-                )
-                first_message = False
-
-            for event in stream:
-                if event.type == "agent.message":
-                    for block in event.content:
-                        if block.type == "text":
-                            print(block.text, end="", flush=True)
-                            response_parts.append(block.text)
-
-                elif event.type == "agent.custom_tool_use":
-                    if event.tool_name == "delegate_task":
-                        tool_calls.append(event)
-
-                elif event.type == "session.status_idle":
-                    if event.stop_reason.type != "requires_action":
-                        # Normal end_turn — Brain is done
-                        final_response_parts.extend(response_parts)
-                        break
-                    # requires_action means we have pending tool calls — break
-                    # inner loop to process them
-                    break
-
-                elif event.type == "session.status_terminated":
-                    final_response_parts.extend(response_parts)
-                    return "".join(final_response_parts).strip()
-
-        if not tool_calls:
-            # No more tool calls — Brain finished
-            final_response_parts.extend(response_parts)
-            break
-
-        # Process each delegate_task call
-        tool_results: list[dict] = []
-        for call in tool_calls:
-            raw_input = call.input
-            # input may be a dict or a JSON string
-            if isinstance(raw_input, str):
-                raw_input = json.loads(raw_input)
-
-            worker: str = raw_input["worker"]
-            task: str = raw_input["task"]
-
-            print(f"\n\n[BRAIN → {worker.upper()}] Delegating task...")
-            print(f"Task: {task[:120]}{'...' if len(task) > 120 else ''}\n")
-
+        # Call Brain with tool available
+        delay = 2.0
+        response = None
+        for attempt in range(max_retries):
             try:
-                result = run_worker_session(client, worker, task)
-            except Exception as exc:
-                result = f"[ERROR] Worker '{worker}' failed: {exc}"
+                response = client.chat.completions.create(
+                    model=BRAIN_MODEL,
+                    tools=[DELEGATE_TASK_TOOL],
+                    tool_choice="auto",
+                    messages=messages,
+                )
+                break
+            except groq.RateLimitError:
+                if attempt < max_retries - 1:
+                    print(f"[BRAIN] Rate limit hit, retrying in {delay:.0f}s...")
+                    time.sleep(delay)
+                    delay *= 2
+                else:
+                    raise
 
-            if delegations_log is not None:
-                delegations_log.append(
-                    {"worker": worker, "task": task, "result": result}
+        choice = response.choices[0]
+        finish_reason = choice.finish_reason
+        assistant_message = choice.message
+
+        # Append assistant turn to history
+        messages.append(assistant_message.model_dump(exclude_none=True))
+
+        if finish_reason == "stop":
+            # Brain is done — return final response
+            final = assistant_message.content or ""
+            print(final)
+            return final
+
+        if finish_reason == "tool_calls" and assistant_message.tool_calls:
+            tool_results: list[dict] = []
+
+            for call in assistant_message.tool_calls:
+                if call.function.name != "delegate_task":
+                    continue
+
+                args = json.loads(call.function.arguments)
+                worker: str = args["worker"]
+                task: str = args["task"]
+
+                print(f"\n[BRAIN → {worker.upper()}] Delegating task...")
+                print(f"Task: {task[:120]}{'...' if len(task) > 120 else ''}\n")
+
+                try:
+                    result = run_worker(worker, task)
+                except Exception as exc:
+                    result = f"[ERROR] Worker '{worker}' failed: {exc}"
+
+                # Truncate very long results to avoid confusing the model
+                max_result_len = 4000
+                if len(result) > max_result_len:
+                    result = result[:max_result_len] + "\n\n[... truncated ...]"
+
+                if delegations_log is not None:
+                    delegations_log.append(
+                        {"worker": worker, "task": task, "result": result}
+                    )
+
+                tool_results.append(
+                    {
+                        "role": "tool",
+                        "tool_call_id": call.id,
+                        "content": result,
+                    }
                 )
 
-            tool_results.append(
-                {
-                    "type": "user.custom_tool_result",
-                    "custom_tool_use_id": call.id,
-                    "content": [{"type": "text", "text": result}],
-                }
-            )
+            messages.extend(tool_results)
+            # Loop back to call Brain again with tool results injected
+            continue
 
-        # Send all tool results back to Brain in one batch
-        client.beta.sessions.events.send(
-            session_id=session_id,
-            events=tool_results,
-        )
-
-    print()  # newline after streamed output
-    return "".join(final_response_parts).strip()
+        # Unexpected finish_reason — return whatever content we have
+        return assistant_message.content or ""
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(
-        description="Cérebro-Operário — multi-agent orchestrator"
+        description="Cérebro-Operário — multi-agent orchestrator (Groq/Llama)"
     )
-    parser.add_argument("prompt", help="Task to submit to the Brain agent")
+    parser.add_argument("prompt", help="Task to submit to the Brain")
     args = parser.parse_args()
 
     result = run(args.prompt)

@@ -1,0 +1,30 @@
+# Variáveis de ambiente (contém segredos/chaves de API)
+.env
+
+# Ambiente virtual Python
+venv/
+env/
+.venv/
+
+# Cache Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.pyc
+*.pyo
+
+# IDE JetBrains (PyCharm, etc.)
+.idea/
+*.iml
+
+# Arquivos de saída de runtime
+.output.txt
+*.log
+
+# Planos gerados pelo Junie (artefatos de sessão)
+.junie/plans/
+
+# Distribuição / packaging Python
+dist/
+build/
+*.egg-info/
